@@ -1,0 +1,116 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    function isSignedIn() { return request.auth != null; }
+    function isVerified() { return isSignedIn() && request.auth.token.email_verified == true; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+
+    // --- User Rules ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt'])
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 100
+        && data.email is string && data.email.size() <= 200
+        && (data.get('bio', '') is string && data.get('bio', '').size() <= 500)
+        && data.createdAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn();
+      allow list: if isSignedIn(); // In a social app, users are public but sensitive data should be isolated (PII in subcollection)
+      allow create: if isVerified() && isValidId(userId) && isValidUser(incoming());
+      allow update: if isVerified() && isOwner(userId) && (
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'bio', 'photoURL'])
+      );
+    }
+
+    // --- Post Rules ---
+    function isValidPost(data) {
+      return data.keys().hasAll(['authorId', 'authorName', 'imageUrl', 'caption', 'likesCount', 'commentsCount', 'createdAt'])
+        && data.authorId == request.auth.uid
+        && data.authorName is string && data.authorName.size() <= 100
+        && data.imageUrl is string && data.imageUrl.size() <= 1000
+        && data.caption is string && data.caption.size() <= 2000
+        && data.likesCount == 0
+        && data.commentsCount == 0
+        && data.createdAt == request.time;
+    }
+
+    match /posts/{postId} {
+      allow read: if isSignedIn();
+      allow create: if isVerified() && isValidId(postId) && isValidPost(incoming());
+      allow delete: if isVerified() && isOwner(existing().authorId);
+      // Updates are restricted (likes/comments handled via cloud functions or atomic ops if client-side, but usually we need strict update rules)
+      // Here we might allow incrementing counts if we trust the client (not ideal) or use subcollections for likes.
+      // Let's use subcollections for likes and comments.
+      allow update: if isVerified() && isOwner(existing().authorId) && (
+        incoming().diff(existing()).affectedKeys().hasOnly(['caption'])
+      );
+    }
+
+    match /posts/{postId}/comments/{commentId} {
+      allow read: if isSignedIn();
+      allow create: if isVerified() && isValidId(commentId) && (
+        incoming().authorId == request.auth.uid &&
+        incoming().text is string && incoming().text.size() <= 1000 &&
+        incoming().createdAt == request.time
+      );
+      allow delete: if isVerified() && (isOwner(existing().authorId) || isOwner(get(/databases/$(database)/documents/posts/$(postId)).data.authorId));
+    }
+
+    match /posts/{postId}/likes/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isVerified() && userId == request.auth.uid;
+      allow delete: if isVerified() && userId == request.auth.uid;
+    }
+
+    // --- Listing Rules ---
+    function isValidListing(data) {
+      return data.keys().hasAll(['vendorId', 'vendorName', 'title', 'description', 'price', 'category', 'imageUrl', 'status', 'createdAt'])
+        && data.vendorId == request.auth.uid
+        && data.title is string && data.title.size() <= 200
+        && data.description is string && data.description.size() <= 5000
+        && data.price is number && data.price >= 0
+        && data.category is string && data.category.size() <= 50
+        && data.status in ['active', 'sold']
+        && data.createdAt == request.time;
+    }
+
+    match /listings/{listingId} {
+      allow read: if isSignedIn();
+      allow create: if isVerified() && isValidId(listingId) && isValidListing(incoming());
+      allow update: if isVerified() && isOwner(existing().vendorId) && (
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'price', 'category', 'status', 'imageUrl'])
+        && incoming().vendorId == existing().vendorId // vendorId immutable
+      );
+      allow delete: if isVerified() && isOwner(existing().vendorId);
+    }
+
+    // --- Chat Rules ---
+    match /chats/{chatId} {
+      allow read: if isSignedIn() && request.auth.uid in resource.data.participants;
+      allow create: if isVerified() && request.auth.uid in incoming().participants && incoming().participants.size() == 2;
+      allow update: if isVerified() && request.auth.uid in existing().participants && (
+        incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'updatedAt'])
+      );
+    }
+
+    match /chats/{chatId}/messages/{messageId} {
+      allow read: if isSignedIn() && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+      allow create: if isVerified() && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants && (
+        incoming().senderId == request.auth.uid &&
+        incoming().text is string && incoming().text.size() <= 2000 &&
+        incoming().createdAt == request.time
+      );
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "SocialMarket",
+  "description": "A high-performance hybrid social media and marketplace platform featuring real-time chat, infinite feed, and AI-powered listings.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "real-time-chat",
+    "social-feed",
+    "marketplace"
+  ]
+}
